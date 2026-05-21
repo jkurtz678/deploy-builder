@@ -665,19 +665,36 @@ func getPRsForMember(member TeamMember) ([]PullRequest, error) {
 }
 
 func fetchAllTeamBranches() ([]BranchInfo, map[string][]PullRequest, error) {
-	var branches []BranchInfo
 	prsByMember := make(map[string][]PullRequest)
 
+	type result struct {
+		member TeamMember
+		prs    []PullRequest
+		err    error
+	}
+
+	results := make(chan result, len(config.Team))
 	for _, member := range config.Team {
-		prs, err := getPRsForMember(member)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%sWarning: Error fetching PRs for %s: %v%s\n", Yellow, member.Name, err, Reset)
+		member := member
+		go func() {
+			prs, err := getPRsForMember(member)
+			results <- result{member: member, prs: prs, err: err}
+		}()
+	}
+
+	for i := 0; i < len(config.Team); i++ {
+		r := <-results
+		if r.err != nil {
+			fmt.Fprintf(os.Stderr, "%sWarning: Error fetching PRs for %s: %v%s\n", Yellow, r.member.Name, r.err, Reset)
 			continue
 		}
+		prsByMember[r.member.Name] = r.prs
+	}
 
-		prsByMember[member.Name] = prs
-
-		for _, pr := range prs {
+	// Iterate config.Team in original order so the branch list is deterministic.
+	var branches []BranchInfo
+	for _, member := range config.Team {
+		for _, pr := range prsByMember[member.Name] {
 			branches = append(branches, BranchInfo{
 				Name:    pr.Source.Branch.Name,
 				Author:  member.Name,
@@ -1166,6 +1183,54 @@ func indexCooldown() {
 	time.Sleep(200 * time.Millisecond)
 }
 
+// Background `git fetch origin` state. Started early in main() so the network
+// round-trip overlaps with the Bitbucket PR fetch and any user prompts.
+var (
+	bgFetchDone   chan struct{}
+	bgFetchErr    error
+	bgFetchOutput string
+)
+
+func startBackgroundFetch() {
+	if bgFetchDone != nil {
+		return
+	}
+	bgFetchDone = make(chan struct{})
+	go func() {
+		defer close(bgFetchDone)
+		cmd := exec.Command("git", "fetch", "origin")
+		output, err := cmd.CombinedOutput()
+		bgFetchOutput = string(output)
+		bgFetchErr = err
+	}()
+}
+
+// awaitBackgroundFetch prints a status line, waits for the background fetch to
+// finish (or runs one synchronously if none was started), and returns its error.
+func awaitBackgroundFetch(label string) error {
+	fmt.Printf("%s%s%s", Bold, label, Reset)
+
+	if bgFetchDone == nil {
+		_, err := runCommandQuiet("git", "fetch", "origin")
+		if err != nil {
+			fmt.Printf(" %s✗%s\n", Red, Reset)
+			return err
+		}
+		fmt.Printf(" %s✓%s\n", Green, Reset)
+		return nil
+	}
+
+	<-bgFetchDone
+	if bgFetchErr != nil {
+		fmt.Printf(" %s✗%s\n", Red, Reset)
+		fmt.Printf("%sCommand failed: git fetch origin%s\n", Red, Reset)
+		fmt.Printf("%s%s%s\n", Dim, bgFetchOutput, Reset)
+		return bgFetchErr
+	}
+	fmt.Printf(" %s✓%s\n", Green, Reset)
+	return nil
+}
+
 func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool) error {
 	fmt.Printf("%sProcessing: %s%s\n", Cyan, branch, Reset)
 
@@ -1303,12 +1368,10 @@ func resyncAll(deployBranch string, branches []BranchInfo) bool {
 		fmt.Printf("  • %s\n", b)
 	}
 
-	fmt.Printf("\n%sFetching latest from origin...%s", Bold, Reset)
-	if _, err := runCommandQuiet("git", "fetch", "origin"); err != nil {
-		fmt.Printf(" %s✗%s\n", Red, Reset)
+	fmt.Println()
+	if err := awaitBackgroundFetch("Fetching latest from origin..."); err != nil {
 		return false
 	}
-	fmt.Printf(" %s✓%s\n", Green, Reset)
 
 	fmt.Printf("\n%sResyncing %d branches...%s\n", Bold, len(mergedBranches), Reset)
 	for i, branch := range mergedBranches {
@@ -1387,9 +1450,10 @@ func resyncMode(deployBranch string, branches []BranchInfo) {
 				return
 			}
 
-			fmt.Printf("\n%sFetching latest from origin...%s", Bold, Reset)
-			_, _ = runCommandQuiet("git", "fetch", "origin")
-			fmt.Printf(" %s✓%s\n", Green, Reset)
+			fmt.Println()
+			if err := awaitBackgroundFetch("Fetching latest from origin..."); err != nil {
+				return
+			}
 
 			var branchNames []string
 			for i, b := range selected {
@@ -1425,9 +1489,10 @@ func resyncMode(deployBranch string, branches []BranchInfo) {
 		return
 	}
 
-	fmt.Printf("\n%sFetching latest from origin...%s", Bold, Reset)
-	_, _ = runCommandQuiet("git", "fetch", "origin")
-	fmt.Printf(" %s✓%s\n", Green, Reset)
+	fmt.Println()
+	if err := awaitBackgroundFetch("Fetching latest from origin..."); err != nil {
+		return
+	}
 
 	var branchNames []string
 	for i, b := range selected {
@@ -1534,13 +1599,11 @@ func createMode(branches []BranchInfo, prsByMember map[string][]PullRequest) {
 	}
 
 	// Step 3: Fetch and update origin/master
-	fmt.Printf("\n%sStep 3: Fetching latest from origin...%s", Bold, Reset)
-	if _, err := runCommandQuiet("git", "fetch", "origin"); err != nil {
-		fmt.Printf(" %s✗%s\n", Red, Reset)
+	fmt.Println()
+	if err := awaitBackgroundFetch("Step 3: Fetching latest from origin..."); err != nil {
 		fmt.Printf("%sError fetching from origin: %v%s\n", Red, err, Reset)
 		os.Exit(1)
 	}
-	fmt.Printf(" %s✓%s\n", Green, Reset)
 
 	// Step 4: Create deploy branch from origin/master
 	fmt.Printf("\n%sStep 4: Creating deploy branch from origin/master...%s", Bold, Reset)
@@ -1895,6 +1958,10 @@ func main() {
 
 	// Always use worktree to keep main repo untouched
 	setupWorktree()
+
+	// Kick off `git fetch origin` in the background so it overlaps with the
+	// Bitbucket PR fetch, mode selection, and any subsequent prompts.
+	startBackgroundFetch()
 
 	// Handle explicit -rs flag (fast path for CI/scripts)
 	if mode == "resync" {
