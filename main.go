@@ -99,6 +99,8 @@ type BranchInfo struct {
 }
 
 var config Config
+var useWorktree, cleanWorktree bool
+var worktreePath, mainRepoPath string
 
 func getConfigDir() string {
 	home, _ := os.UserHomeDir()
@@ -115,6 +117,72 @@ func getEnvPath() string {
 
 func getDeploysDir() string {
 	return filepath.Join(getConfigDir(), "deploys")
+}
+
+func getWorktreeDir() string {
+	return filepath.Join(getConfigDir(), "worktrees")
+}
+
+func getWorktreePath(repoSlug string) string {
+	return filepath.Join(getWorktreeDir(), repoSlug)
+}
+
+func setupWorktree() {
+	var err error
+	mainRepoPath, err = os.Getwd()
+	if err != nil {
+		fmt.Printf("%sError: Could not determine current directory: %v%s\n", Red, err, Reset)
+		os.Exit(1)
+	}
+
+	wtPath := getWorktreePath(config.RepoSlug)
+	worktreePath = wtPath
+
+	if cleanWorktree {
+		fmt.Printf("Cleaning worktree...")
+		runCommandSilent("git", "worktree", "remove", "--force", wtPath)
+		os.RemoveAll(wtPath)
+		runCommandSilent("git", "worktree", "prune")
+		fmt.Printf(" %s✓%s\n", Green, Reset)
+	}
+
+	// Check if worktree directory already exists
+	if _, statErr := os.Stat(filepath.Join(wtPath, ".git")); statErr == nil {
+		// Worktree exists, reuse it
+		fmt.Printf("%sUsing worktree: %s%s\n", Dim, wtPath, Reset)
+		if err := os.Chdir(wtPath); err != nil {
+			fmt.Printf("%sError: Could not enter worktree: %v%s\n", Red, err, Reset)
+			os.Exit(1)
+		}
+
+		// Abort any in-progress operations from a previous run
+		runGitSilent("merge", "--abort")
+		runGitSilent("rebase", "--abort")
+
+		// Reset to origin/master for a clean starting state
+		runGitQuiet("fetch", "origin")
+		runGitQuiet("checkout", "-f", "--detach", "origin/master")
+		runGitQuiet("clean", "-fd")
+	} else {
+		// Create new worktree
+		fmt.Printf("Creating worktree at %s...", wtPath)
+		if err := os.MkdirAll(filepath.Dir(wtPath), 0755); err != nil {
+			fmt.Printf(" %s✗%s\n", Red, Reset)
+			fmt.Printf("%sError creating worktree directory: %v%s\n", Red, err, Reset)
+			os.Exit(1)
+		}
+
+		if _, err := runCommandQuiet("git", "worktree", "add", "--detach", wtPath, "origin/master"); err != nil {
+			fmt.Printf(" %s✗%s\n", Red, Reset)
+			os.Exit(1)
+		}
+		fmt.Printf(" %s✓%s\n", Green, Reset)
+
+		if err := os.Chdir(wtPath); err != nil {
+			fmt.Printf("%sError: Could not enter worktree: %v%s\n", Red, err, Reset)
+			os.Exit(1)
+		}
+	}
 }
 
 func getDeployMetadataPath(branchName string) string {
@@ -193,6 +261,75 @@ func addBranchesToDeployMetadata(deployBranch string, newBranches []string, newA
 	}
 
 	return saveDeployMetadata(deployBranch, meta.Branches, meta.BranchAuthors)
+}
+
+// findMostRecentDeploy reads all deploy metadata files and returns the most recently updated one.
+func findMostRecentDeploy() *DeployMetadata {
+	dir := getDeploysDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+
+	var best *DeployMetadata
+	var bestTime time.Time
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+
+		var meta DeployMetadata
+		if err := json.Unmarshal(data, &meta); err != nil {
+			continue
+		}
+
+		t, err := time.Parse(time.RFC3339, meta.UpdatedAt)
+		if err != nil {
+			continue
+		}
+
+		if best == nil || t.After(bestTime) {
+			bestTime = t
+			m := meta // copy
+			best = &m
+		}
+	}
+
+	return best
+}
+
+// selectCreateOrResync presents the user with a choice to continue the most recent deploy or create a new one.
+func selectCreateOrResync(recentDeploy *DeployMetadata) string {
+	branchCount := len(recentDeploy.Branches)
+	continueLabel := fmt.Sprintf("[~] Continue deploy: %s (%d branches)", recentDeploy.DeployBranch, branchCount)
+	createLabel := "[+] Create new deploy branch"
+	options := continueLabel + "\n" + createLabel
+
+	cmd := exec.Command("fzf",
+		"--header=What would you like to do?",
+		"--prompt=> ",
+		"--height=~10",
+		"--border=rounded",
+		"--ansi",
+		"--no-info")
+	cmd.Stdin = strings.NewReader(options)
+	cmd.Stderr = os.Stderr
+
+	output, err := cmd.Output()
+	if err != nil {
+		return "create"
+	}
+
+	if strings.Contains(string(output), "Continue deploy") {
+		return "resync"
+	}
+	return "create"
 }
 
 func loadEnvFile() {
@@ -461,44 +598,11 @@ func runSetup() {
 
 	// Preview servers (optional)
 	fmt.Printf("\n%sPreview Servers (Optional)%s\n", Bold, Reset)
-	fmt.Printf("%sDeploys are run via SSH using: osgdeploy --env-name=<env> --checkout-branch=<branch>%s\n\n", Dim, Reset)
+	fmt.Printf("%sDeploy branches to preview environments via SSH.%s\n\n", Dim, Reset)
 
 	config.PreviewServers = []PreviewServer{}
 	if promptYesNo("Set up preview servers?") {
-		fmt.Printf("\n%sSSH Connection Settings%s\n", Bold, Reset)
-		fmt.Printf("%s(These are shared across all preview servers)%s\n\n", Dim, Reset)
-
-		config.SSHUsername = prompt("Your SSH username (e.g. osg_jacksonk): ")
-		config.JumpServer = prompt("Jump server hostname: ")
-		config.SSHKeyName = prompt("SSH key filename (in ~/.ssh/, e.g. preview-dev-access.key): ")
-
-		fmt.Printf("\n%sPreview Servers%s\n", Bold, Reset)
-		fmt.Printf("%sFor each server you'll need the env name and its hostname.%s\n\n", Dim, Reset)
-
-		for {
-			name := prompt("Server display name (empty to finish): ")
-			if name == "" {
-				break
-			}
-
-			envName := prompt("  Env name (e.g. preview-ui-history): ")
-			hostname := prompt("  Server hostname (e.g. preview-ui-history-deploy-a.preview.example.com): ")
-
-			config.PreviewServers = append(config.PreviewServers, PreviewServer{
-				Name:     name,
-				EnvName:  envName,
-				Hostname: hostname,
-			})
-			fmt.Printf("%s✓ Added server '%s'%s\n", Green, name, Reset)
-		}
-
-		if len(config.PreviewServers) > 0 {
-			fmt.Printf("\n%sGenerated command preview:%s\n", Dim, Reset)
-			for _, s := range config.PreviewServers {
-				cmd := getPreviewCommand(s, "{branch}")
-				fmt.Printf("  %s%s%s: %s\n", Cyan, s.Name, Reset, cmd)
-			}
-		}
+		promptPreviewServers()
 	}
 
 	// Save config
@@ -745,6 +849,27 @@ func promptWithDefault(message string, defaultValue string) string {
 func promptYesNo(message string) bool {
 	response := prompt(message + " (y/n): ")
 	return strings.ToLower(response) == "y" || strings.ToLower(response) == "yes"
+}
+
+func promptManualBranches() []BranchInfo {
+	if !promptYesNo("\nAdd any branches manually?") {
+		return nil
+	}
+
+	var branches []BranchInfo
+	fmt.Printf("%sType branch names (empty line to finish):%s\n", Dim, Reset)
+	for {
+		name := prompt("  Branch: ")
+		if name == "" {
+			break
+		}
+		name = strings.TrimPrefix(name, "origin/")
+		branches = append(branches, BranchInfo{
+			Name:   name,
+			Author: "Other",
+		})
+	}
+	return branches
 }
 
 func selectBranchesWithFzf(branches []BranchInfo) ([]BranchInfo, error) {
@@ -1041,20 +1166,34 @@ func indexCooldown() {
 	time.Sleep(200 * time.Millisecond)
 }
 
-func syncAndMergeBranch(branch string, deployBranch string) error {
+func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool) error {
 	fmt.Printf("%sProcessing: %s%s\n", Cyan, branch, Reset)
 
 	// Checkout the feature branch
 	fmt.Printf("  Checking out...")
-	if err := runGitQuiet("checkout", branch); err != nil {
-		// Branch might not exist locally, try to fetch it
-		if err := runGitQuiet("checkout", "-b", branch, "origin/"+branch); err != nil {
-			// Try just checking out from origin
-			if err := runGitQuiet("checkout", "--track", "origin/"+branch); err != nil {
-				fmt.Printf(" %s✗%s\n", Red, Reset)
-				return fmt.Errorf("error checking out branch: %v", err)
-			}
+	var checkoutOutput string
+	var checkoutErr error
+	checkoutOutput, checkoutErr = runGitSilent("checkout", branch)
+	firstOutput := checkoutOutput
+	if checkoutErr != nil {
+		// Branch might not exist locally, try to create from origin
+		checkoutOutput, checkoutErr = runGitSilent("checkout", "-b", branch, "origin/"+branch)
+	}
+	if checkoutErr != nil {
+		// Try tracking from origin
+		checkoutOutput, checkoutErr = runGitSilent("checkout", "--track", "origin/"+branch)
+	}
+	if checkoutErr != nil {
+		fmt.Printf(" %s✗%s\n", Red, Reset)
+		if useWorktree && strings.Contains(checkoutOutput, "is already checked out at") {
+			return fmt.Errorf("branch '%s' is checked out in another worktree — switch to a different branch there first", branch)
 		}
+		// Show first attempt's output if it differs — it's usually the most relevant
+		detail := strings.TrimSpace(checkoutOutput)
+		if first := strings.TrimSpace(firstOutput); first != "" && first != detail {
+			detail = first + "\n" + detail
+		}
+		return fmt.Errorf("error checking out branch %s:\n%s", branch, detail)
 	}
 	fmt.Printf(" %s✓%s\n", Green, Reset)
 	indexCooldown()
@@ -1072,43 +1211,45 @@ func syncAndMergeBranch(branch string, deployBranch string) error {
 
 	indexCooldown()
 
-	// Merge origin/master into feature branch
-	fmt.Printf("  Syncing with master...")
-	headBefore = getHeadCommit()
-	if err := runGitQuiet("merge", "origin/master", "-m", fmt.Sprintf("Merge origin/master into %s", branch)); err != nil {
-		if checkGitConflicts() {
+	if syncWithMaster {
+		// Merge origin/master into feature branch
+		fmt.Printf("  Syncing with master...")
+		headBefore = getHeadCommit()
+		if err := runGitQuiet("merge", "origin/master", "-m", fmt.Sprintf("Merge origin/master into %s", branch)); err != nil {
+			if checkGitConflicts() {
+				fmt.Printf(" %s✗%s\n", Red, Reset)
+				fmt.Printf("\n%s╔════════════════════════════════════════════════════════════════╗%s\n", Red, Reset)
+				fmt.Printf("%s║  MERGE CONFLICT while syncing with master                      ║%s\n", Red, Reset)
+				fmt.Printf("%s║  Branch: %-52s ║%s\n", Red, truncate(branch, 52), Reset)
+				fmt.Printf("%s║  Please resolve conflicts manually, then re-run this tool.     ║%s\n", Red, Reset)
+				fmt.Printf("%s╚════════════════════════════════════════════════════════════════╝%s\n", Red, Reset)
+				return fmt.Errorf("merge conflict")
+			}
 			fmt.Printf(" %s✗%s\n", Red, Reset)
-			fmt.Printf("\n%s╔════════════════════════════════════════════════════════════════╗%s\n", Red, Reset)
-			fmt.Printf("%s║  MERGE CONFLICT while syncing with master                      ║%s\n", Red, Reset)
-			fmt.Printf("%s║  Branch: %-52s ║%s\n", Red, truncate(branch, 52), Reset)
-			fmt.Printf("%s║  Please resolve conflicts manually, then re-run this tool.     ║%s\n", Red, Reset)
-			fmt.Printf("%s╚════════════════════════════════════════════════════════════════╝%s\n", Red, Reset)
-			return fmt.Errorf("merge conflict")
+			return fmt.Errorf("error syncing with master: %v", err)
 		}
-		fmt.Printf(" %s✗%s\n", Red, Reset)
-		return fmt.Errorf("error syncing with master: %v", err)
-	}
-	headAfter = getHeadCommit()
-	if headBefore != headAfter {
-		fmt.Printf(" %s✓↓%s\n", Green, Reset)
-	} else {
-		fmt.Printf(" %s✓%s\n", Green, Reset)
-	}
+		headAfter = getHeadCommit()
+		if headBefore != headAfter {
+			fmt.Printf(" %s✓↓%s\n", Green, Reset)
+		} else {
+			fmt.Printf(" %s✓%s\n", Green, Reset)
+		}
 
-	indexCooldown()
+		indexCooldown()
 
-	// Push synced feature branch to origin
-	fmt.Printf("  Pushing to origin...")
-	output, err := runGitSilent("push", "origin", branch)
-	if err != nil {
-		fmt.Printf(" %s⚠%s %s(could not push, continuing)%s\n", Yellow, Reset, Dim, Reset)
-	} else if strings.Contains(output, "Everything up-to-date") {
-		fmt.Printf(" %s✓%s\n", Green, Reset)
-	} else {
-		fmt.Printf(" %s✓↑%s\n", Green, Reset)
+		// Push synced feature branch to origin
+		fmt.Printf("  Pushing to origin...")
+		output, err := runGitSilent("push", "origin", branch)
+		if err != nil {
+			fmt.Printf(" %s⚠%s %s(could not push, continuing)%s\n", Yellow, Reset, Dim, Reset)
+		} else if strings.Contains(output, "Everything up-to-date") {
+			fmt.Printf(" %s✓%s\n", Green, Reset)
+		} else {
+			fmt.Printf(" %s✓↑%s\n", Green, Reset)
+		}
+
+		indexCooldown()
 	}
-
-	indexCooldown()
 
 	// Return to deploy branch
 	fmt.Printf("  Returning to deploy...")
@@ -1172,7 +1313,8 @@ func resyncAll(deployBranch string, branches []BranchInfo) bool {
 	fmt.Printf("\n%sResyncing %d branches...%s\n", Bold, len(mergedBranches), Reset)
 	for i, branch := range mergedBranches {
 		fmt.Printf("\n%s[%d/%d]%s ", Cyan, i+1, len(mergedBranches), Reset)
-		if err := syncAndMergeBranch(branch, deployBranch); err != nil {
+		if err := syncAndMergeBranch(branch, deployBranch, i == 0); err != nil {
+			fmt.Printf("\n%s%v%s\n", Red, err, Reset)
 			return false
 		}
 	}
@@ -1252,7 +1394,8 @@ func resyncMode(deployBranch string, branches []BranchInfo) {
 			var branchNames []string
 			for i, b := range selected {
 				fmt.Printf("\n%s[%d/%d]%s ", Cyan, i+1, len(selected), Reset)
-				if err := syncAndMergeBranch(b.Name, deployBranch); err != nil {
+				if err := syncAndMergeBranch(b.Name, deployBranch, i == 0); err != nil {
+					fmt.Printf("\n%s%v%s\n", Red, err, Reset)
 					return
 				}
 				branchNames = append(branchNames, b.Name)
@@ -1269,7 +1412,15 @@ func resyncMode(deployBranch string, branches []BranchInfo) {
 	// Add new branches - show fzf with all team PRs
 	fmt.Printf("\n%sSelect additional branches to add:%s\n", Bold, Reset)
 	selected, err := selectBranchesWithFzf(branches)
-	if err != nil || len(selected) == 0 {
+	if err != nil {
+		selected = nil
+	}
+
+	// Offer to add manual branches (from outside the team)
+	manualBranches := promptManualBranches()
+	selected = append(selected, manualBranches...)
+
+	if len(selected) == 0 {
 		fmt.Println("No branches selected.")
 		return
 	}
@@ -1281,7 +1432,8 @@ func resyncMode(deployBranch string, branches []BranchInfo) {
 	var branchNames []string
 	for i, b := range selected {
 		fmt.Printf("\n%s[%d/%d]%s ", Cyan, i+1, len(selected), Reset)
-		if err := syncAndMergeBranch(b.Name, deployBranch); err != nil {
+		if err := syncAndMergeBranch(b.Name, deployBranch, true); err != nil {
+			fmt.Printf("\n%s%v%s\n", Red, err, Reset)
 			return
 		}
 		branchNames = append(branchNames, b.Name)
@@ -1410,6 +1562,10 @@ func createMode(branches []BranchInfo, prsByMember map[string][]PullRequest) {
 		os.Exit(1)
 	}
 
+	// Offer to add manual branches (from outside the team)
+	manualBranches := promptManualBranches()
+	selectedBranches = append(selectedBranches, manualBranches...)
+
 	if len(selectedBranches) == 0 {
 		fmt.Printf("%sNo branches selected%s\n", Yellow, Reset)
 		_, _ = runCommandQuiet("git", "checkout", "master")
@@ -1443,7 +1599,8 @@ func createMode(branches []BranchInfo, prsByMember map[string][]PullRequest) {
 
 	for i, branch := range selectedBranches {
 		fmt.Printf("\n%s[%d/%d]%s ", Cyan, i+1, len(selectedBranches), Reset)
-		if err := syncAndMergeBranch(branch.Name, branchName); err != nil {
+		if err := syncAndMergeBranch(branch.Name, branchName, false); err != nil {
+			fmt.Printf("\n%s%v%s\n", Red, err, Reset)
 			os.Exit(1)
 		}
 		mergedBranches[branch.Author] = append(mergedBranches[branch.Author], branch.Name)
@@ -1515,17 +1672,98 @@ func editTeamMembers() {
 	fmt.Println()
 }
 
+func promptPreviewServers() {
+	fmt.Printf("\n%sSSH Connection%s\n", Bold, Reset)
+	config.SSHUsername = prompt("SSH username (e.g. osg_jacksonk): ")
+	config.JumpServer = prompt("Jump server hostname: ")
+	config.SSHKeyName = prompt("SSH key filename (in ~/.ssh/): ")
+
+	fmt.Printf("\n%sServers%s\n", Bold, Reset)
+	fmt.Printf("%sFor each server, enter the env name and deploy hostname.%s\n\n", Dim, Reset)
+
+	config.PreviewServers = []PreviewServer{}
+	for {
+		name := prompt("Server name (empty to finish): ")
+		if name == "" {
+			break
+		}
+
+		envName := prompt("  Env name (e.g. preview-ui-history): ")
+		hostname := prompt("  Deploy hostname: ")
+
+		config.PreviewServers = append(config.PreviewServers, PreviewServer{
+			Name:     name,
+			EnvName:  envName,
+			Hostname: hostname,
+		})
+		fmt.Printf("%s✓ Added '%s'%s\n\n", Green, name, Reset)
+	}
+
+	if len(config.PreviewServers) > 0 {
+		fmt.Printf("\n%sGenerated commands:%s\n", Dim, Reset)
+		for _, s := range config.PreviewServers {
+			fmt.Printf("  %s%s%s: %s\n", Cyan, s.Name, Reset, getPreviewCommand(s, "{branch}"))
+		}
+	}
+}
+
+func editPreviewServers() {
+	fmt.Printf("\n%s%s Edit Preview Servers %s\n", Bold, Cyan, Reset)
+	fmt.Printf("%s%s%s\n\n", Dim, strings.Repeat("─", 50), Reset)
+
+	if !configExists() {
+		fmt.Printf("%sNo configuration found. Run 'deploy-builder --setup' first.%s\n", Yellow, Reset)
+		return
+	}
+
+	if err := loadConfig(); err != nil {
+		fmt.Printf("%sError loading config: %v%s\n", Red, err, Reset)
+		return
+	}
+
+	if len(config.PreviewServers) > 0 {
+		fmt.Printf("%sCurrent preview servers:%s\n", Bold, Reset)
+		for _, s := range config.PreviewServers {
+			fmt.Printf("  • %s%s%s → %s\n", Cyan, s.Name, Reset, getPreviewCommand(s, "{branch}"))
+		}
+		fmt.Println()
+
+		if !promptYesNo("Replace existing preview servers?") {
+			fmt.Println("Cancelled.")
+			return
+		}
+	}
+
+	promptPreviewServers()
+
+	if err := saveConfig(); err != nil {
+		fmt.Printf("%sError saving config: %v%s\n", Red, err, Reset)
+		return
+	}
+
+	fmt.Printf("\n%s✓ Updated preview servers.%s\n\n", Green, Reset)
+}
+
 func printUsage() {
 	fmt.Printf("\n%s%s Deploy Branch Builder %s\n", Bold, Cyan, Reset)
 	fmt.Printf("%s%s%s\n\n", Dim, strings.Repeat("─", 50), Reset)
 	fmt.Println("Usage: deploy-builder [options]")
 	fmt.Println()
 	fmt.Println("Options:")
-	fmt.Println("  -rs        Resync all branches on current deploy branch")
-	fmt.Println("  --setup    Run configuration setup")
-	fmt.Println("  --team     Edit team members")
-	fmt.Println("  --config   Show current configuration")
-	fmt.Println("  --help     Show this help message")
+	fmt.Println("  --clean-worktree  Remove and recreate the worktree")
+	fmt.Println("  -rs <branch>      Resync all branches on deploy branch (fast path)")
+	fmt.Println("  --setup           Run configuration setup")
+	fmt.Println("  --team            Edit team members")
+	fmt.Println("  --preview         Edit preview server commands")
+	fmt.Println("  --config          Show current configuration")
+	fmt.Println("  --help            Show this help message")
+	fmt.Println()
+	fmt.Println("Worktree mode is always on — the main repo is never modified.")
+	fmt.Println()
+	fmt.Println("Examples:")
+	fmt.Println("  deploy-builder                Interactive mode (continue recent or create)")
+	fmt.Println("  deploy-builder -rs 20260427-my-deploy")
+	fmt.Println("                                Resync all branches (fast path for CI)")
 	fmt.Println()
 }
 
@@ -1562,11 +1800,8 @@ func showConfig() {
 		fmt.Printf("  SSH key: ~/.ssh/%s\n", config.SSHKeyName)
 		fmt.Printf("\n%sPreview Servers:%s\n", Bold, Reset)
 		for _, s := range config.PreviewServers {
-			if s.Command != "" {
-				fmt.Printf("  • %s (custom command)\n", s.Name)
-			} else {
-				fmt.Printf("  • %s  env=%s  host=%s\n", s.Name, s.EnvName, s.Hostname)
-			}
+			cmd := getPreviewCommand(s, "{branch}")
+			fmt.Printf("  • %s%s%s → %s\n", Cyan, s.Name, Reset, cmd)
 		}
 	}
 	fmt.Println()
@@ -1576,49 +1811,63 @@ func main() {
 	// Load .env file if it exists
 	loadEnvFile()
 
-	// Parse command line arguments
-	for _, arg := range os.Args[1:] {
+	// Phase 1: Collect all flags
+	var mode string // "", "resync", "setup", "team", "preview", "config", "help"
+	var resyncBranch string
+
+	// Worktree mode is always on; -w is accepted as a no-op for backwards compat
+	useWorktree = true
+
+	for i := 1; i < len(os.Args); i++ {
+		arg := os.Args[i]
 		switch arg {
-		case "--setup":
-			runSetup()
-			return
-		case "--team":
-			editTeamMembers()
-			return
-		case "--config":
-			showConfig()
-			return
-		case "--help", "-h":
-			printUsage()
-			return
+		case "-w":
+			// no-op: worktree is now the default
+		case "--clean-worktree":
+			cleanWorktree = true
 		case "-rs", "--resync":
-			if err := loadConfig(); err != nil {
-				fmt.Printf("%sError loading config: %v%s\n", Red, err, Reset)
-				os.Exit(1)
+			mode = "resync"
+			// Check for optional positional arg (deploy branch name)
+			if i+1 < len(os.Args) && !strings.HasPrefix(os.Args[i+1], "-") {
+				i++
+				resyncBranch = os.Args[i]
 			}
-			currentBranch := getCurrentBranch()
-			if !isDeployBranch(currentBranch) {
-				fmt.Printf("%sError: Current branch '%s' is not a deploy branch.%s\n", Red, currentBranch, Reset)
-				fmt.Printf("Switch to a deploy branch first (e.g. 20260323-my-deploy).\n")
-				os.Exit(1)
-			}
-			fmt.Printf("\n%s%s Deploy Branch Builder %s\n", Bold, Cyan, Reset)
-			fmt.Printf("%s%s%s\n", Dim, strings.Repeat("─", 50), Reset)
-			fmt.Printf("Fetching team PRs from Bitbucket...\n")
-			branches, _, err := fetchAllTeamBranches()
-			if err != nil {
-				fmt.Printf("%sError fetching PRs: %v%s\n", Red, err, Reset)
-				os.Exit(1)
-			}
-			if !resyncAll(currentBranch, branches) {
-				os.Exit(1)
-			}
-			return
+		case "--setup":
+			mode = "setup"
+		case "--team":
+			mode = "team"
+		case "--preview":
+			mode = "preview"
+		case "--config":
+			mode = "config"
+		case "--help", "-h":
+			mode = "help"
 		}
+	}
+
+	// Phase 2: Handle non-git modes (no config/worktree needed)
+	switch mode {
+	case "setup":
+		runSetup()
+		return
+	case "team":
+		editTeamMembers()
+		return
+	case "preview":
+		editPreviewServers()
+		return
+	case "config":
+		showConfig()
+		return
+	case "help":
+		printUsage()
+		return
 	}
 
 	fmt.Printf("\n%s%s Deploy Branch Builder %s\n", Bold, Cyan, Reset)
 	fmt.Printf("%s%s%s\n", Dim, strings.Repeat("─", 50), Reset)
+
+	// Phase 3: Load config, setup worktree, handle git modes
 
 	// Check for config
 	if !configExists() {
@@ -1638,31 +1887,99 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Check we're in a git repo
+	// Check we're in a git repo (before worktree setup)
 	if _, err := runCommandSilent("git", "rev-parse", "--show-toplevel"); err != nil {
 		fmt.Printf("%sError: Not in a git repository%s\n", Red, Reset)
 		os.Exit(1)
 	}
 
-	// Fetch team PRs first (needed for both modes)
+	// Always use worktree to keep main repo untouched
+	setupWorktree()
+
+	// Handle explicit -rs flag (fast path for CI/scripts)
+	if mode == "resync" {
+		var deployBranch string
+		if resyncBranch != "" {
+			deployBranch = resyncBranch
+		} else {
+			deployBranch = getCurrentBranch()
+		}
+
+		if !isDeployBranch(deployBranch) {
+			fmt.Printf("%sError: '%s' is not a deploy branch.%s\n", Red, deployBranch, Reset)
+			fmt.Printf("Usage: deploy-builder -rs <deploy-branch>\n")
+			os.Exit(1)
+		}
+
+		// Checkout deploy branch in the worktree from origin
+		fmt.Printf("Checking out deploy branch '%s'...", deployBranch)
+		_, err := runGitSilent("checkout", "-b", deployBranch, "origin/"+deployBranch)
+		if err != nil {
+			// Branch might already exist locally in the worktree
+			if err := runGitQuiet("checkout", deployBranch); err != nil {
+				fmt.Printf(" %s✗%s\n", Red, Reset)
+				fmt.Printf("%sError: Could not checkout deploy branch '%s'%s\n", Red, deployBranch, Reset)
+				os.Exit(1)
+			}
+			// Reset to match origin
+			runGitQuiet("reset", "--hard", "origin/"+deployBranch)
+		}
+		fmt.Printf(" %s✓%s\n", Green, Reset)
+
+		fmt.Printf("Fetching team PRs from Bitbucket...\n")
+		branches, _, err := fetchAllTeamBranches()
+		if err != nil {
+			fmt.Printf("%sError fetching PRs: %v%s\n", Red, err, Reset)
+			os.Exit(1)
+		}
+		if !resyncAll(deployBranch, branches) {
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Interactive mode: check for recent deploy branch
+	recentDeploy := findMostRecentDeploy()
+
+	if recentDeploy != nil && len(recentDeploy.Branches) > 0 {
+		choice := selectCreateOrResync(recentDeploy)
+
+		if choice == "resync" {
+			deployBranch := recentDeploy.DeployBranch
+
+			// Checkout deploy branch in the worktree from origin
+			fmt.Printf("Checking out deploy branch '%s'...", deployBranch)
+			_, err := runGitSilent("checkout", "-b", deployBranch, "origin/"+deployBranch)
+			if err != nil {
+				if err := runGitQuiet("checkout", deployBranch); err != nil {
+					fmt.Printf(" %s✗%s\n", Red, Reset)
+					fmt.Printf("%sError: Could not checkout deploy branch '%s'%s\n", Red, deployBranch, Reset)
+					os.Exit(1)
+				}
+				runGitQuiet("reset", "--hard", "origin/"+deployBranch)
+			}
+			fmt.Printf(" %s✓%s\n", Green, Reset)
+
+			// Fetch team PRs for the interactive resync menu
+			fmt.Printf("Fetching team PRs from Bitbucket...\n")
+			branches, _, err := fetchAllTeamBranches()
+			if err != nil {
+				fmt.Printf("%sError fetching PRs: %v%s\n", Red, err, Reset)
+				os.Exit(1)
+			}
+
+			resyncMode(deployBranch, branches)
+			return
+		}
+		// User chose create — fall through
+	}
+
+	// Create mode: fetch team PRs and create new deploy branch
 	fmt.Printf("Fetching team PRs from Bitbucket...\n")
 	branches, prsByMember, err := fetchAllTeamBranches()
 	if err != nil {
 		fmt.Printf("%sError fetching PRs: %v%s\n", Red, err, Reset)
 		os.Exit(1)
-	}
-
-	// Check if we're on a deploy branch
-	currentBranch := getCurrentBranch()
-	if isDeployBranch(currentBranch) {
-		fmt.Printf("\n%sDetected deploy branch: %s%s\n", Yellow, currentBranch, Reset)
-		mode := selectMode()
-
-		if mode == "resync" {
-			resyncMode(currentBranch, branches)
-			return
-		}
-		// Otherwise fall through to create mode
 	}
 
 	if len(branches) == 0 {
