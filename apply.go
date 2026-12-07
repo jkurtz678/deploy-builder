@@ -143,6 +143,8 @@ func readApplySpec(r io.Reader) (applySpec, error) {
 
 // applyMain is the entry point for `deploy-builder apply`. It never prompts.
 func applyMain() bool {
+	nonInteractive = true
+
 	if !configExists() {
 		return applyFail("No configuration found. Run 'deploy-builder --setup' first.")
 	}

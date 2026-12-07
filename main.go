@@ -101,6 +101,9 @@ type BranchInfo struct {
 
 var config Config
 var useWorktree, cleanWorktree bool
+
+// nonInteractive is set by `apply`: stdin carries the spec, so nothing may prompt.
+var nonInteractive bool
 var worktreePath, mainRepoPath string
 
 func getConfigDir() string {
@@ -1253,6 +1256,9 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 	emitStep(branch, "checkout", "start")
 	var checkoutOutput string
 	var checkoutErr error
+	// heldAt is set when another worktree has the branch checked out and we are
+	// working on a detached copy of origin's branch instead of the branch itself.
+	heldAt := ""
 	checkoutOutput, checkoutErr = runGitSilent("checkout", branch)
 	firstOutput := checkoutOutput
 	if checkoutErr != nil {
@@ -1267,21 +1273,29 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 		// Branch may be held by another worktree (e.g. the main repo checkout)
 		if m := worktreeConflictRe.FindStringSubmatch(firstOutput + "\n" + checkoutOutput); m != nil {
 			otherPath := m[1]
-			fmt.Printf(" %s✗%s\n", Red, Reset)
-			fmt.Printf("  %sBranch is checked out at %s%s\n", Yellow, otherPath, Reset)
-			if !promptYesNo("  Detach it there (git checkout --detach) and continue?") {
-				emitStep(branch, "checkout", "fail")
-				return fmt.Errorf("branch '%s' is checked out at %s — switch to a different branch there first", branch, otherPath)
-			}
-			fmt.Printf("  Detaching...")
-			if out, err := runCommandSilent("git", "-C", otherPath, "checkout", "--detach"); err != nil {
+			if nonInteractive {
+				// Nobody to ask, and that worktree may have work in progress, so
+				// leave it alone. Nothing below needs the branch itself: origin's
+				// copy, checked out detached, merges and pushes just the same.
+				heldAt = otherPath
+				checkoutOutput, checkoutErr = runGitSilent("checkout", "--detach", "origin/"+branch)
+			} else {
 				fmt.Printf(" %s✗%s\n", Red, Reset)
-				emitStep(branch, "checkout", "fail")
-				return fmt.Errorf("error detaching worktree at %s:\n%s", otherPath, strings.TrimSpace(out))
+				fmt.Printf("  %sBranch is checked out at %s%s\n", Yellow, otherPath, Reset)
+				if !promptYesNo("  Detach it there (git checkout --detach) and continue?") {
+					emitStep(branch, "checkout", "fail")
+					return fmt.Errorf("branch '%s' is checked out at %s — switch to a different branch there first", branch, otherPath)
+				}
+				fmt.Printf("  Detaching...")
+				if out, err := runCommandSilent("git", "-C", otherPath, "checkout", "--detach"); err != nil {
+					fmt.Printf(" %s✗%s\n", Red, Reset)
+					emitStep(branch, "checkout", "fail")
+					return fmt.Errorf("error detaching worktree at %s:\n%s", otherPath, strings.TrimSpace(out))
+				}
+				fmt.Printf(" %s✓%s\n", Green, Reset)
+				fmt.Printf("  Checking out...")
+				checkoutOutput, checkoutErr = runGitSilent("checkout", branch)
 			}
-			fmt.Printf(" %s✓%s\n", Green, Reset)
-			fmt.Printf("  Checking out...")
-			checkoutOutput, checkoutErr = runGitSilent("checkout", branch)
 		}
 	}
 	if checkoutErr != nil {
@@ -1294,7 +1308,11 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 		}
 		return fmt.Errorf("error checking out branch %s:\n%s", branch, detail)
 	}
-	fmt.Printf(" %s✓%s\n", Green, Reset)
+	if heldAt != "" {
+		fmt.Printf(" %s✓%s %s(checked out at %s, left as is; using origin's copy)%s\n", Green, Reset, Dim, heldAt, Reset)
+	} else {
+		fmt.Printf(" %s✓%s\n", Green, Reset)
+	}
 	emitStep(branch, "checkout", "ok")
 	indexCooldown()
 
@@ -1320,6 +1338,16 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 		emitStep(branch, "sync", "start")
 		headBefore = getHeadCommit()
 		if err := runGitQuiet("merge", "origin/master", "-m", fmt.Sprintf("Merge origin/master into %s", branch)); err != nil {
+			if checkGitConflicts() && heldAt != "" {
+				// A half-done merge on a detached HEAD is no place to resolve
+				// anything; the branch lives in the other worktree, so send the
+				// fix there and leave ours clean.
+				fmt.Printf(" %s✗%s\n", Red, Reset)
+				runGitSilent("merge", "--abort")
+				runGitSilent("checkout", deployBranch)
+				emitStep(branch, "sync", "fail")
+				return fmt.Errorf("master does not merge cleanly into '%s', which is checked out at %s.\nMerge origin/master into it there, push, then run this again", branch, heldAt)
+			}
 			if checkGitConflicts() {
 				fmt.Printf(" %s✗%s\n", Red, Reset)
 				emitConflict(branch, "sync")
@@ -1348,7 +1376,11 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 		// Push synced feature branch to origin
 		fmt.Printf("  Pushing to origin...")
 		emitStep(branch, "push", "start")
-		output, err := runGitSilent("push", "origin", branch)
+		pushRef := branch
+		if heldAt != "" {
+			pushRef = "HEAD:refs/heads/" + branch
+		}
+		output, err := runGitSilent("push", "origin", pushRef)
 		if err != nil {
 			fmt.Printf(" %s⚠%s %s(could not push, continuing)%s\n", Yellow, Reset, Dim, Reset)
 			emitStep(branch, "push", "warn")
