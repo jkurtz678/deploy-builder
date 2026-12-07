@@ -546,14 +546,14 @@ func runSetup() {
 
 	config.Workspace = prompt("Workspace: ")
 	config.RepoSlug = prompt("Repository slug: ")
-	config.Username = prompt("Your Bitbucket username: ")
+	config.Username = prompt("Your Atlassian account email: ")
 
-	// Check for API password
+	// Check for API token
 	if os.Getenv("BITBUCKET_API_KEY") == "" {
-		fmt.Printf("\n%sBitbucket API Key%s\n", Bold, Reset)
-		fmt.Printf("%sCreate one at: https://bitbucket.org/account/settings/api-tokens/%s\n", Dim, Reset)
-		fmt.Printf("%sRequired permissions: Repositories (Read), Pull requests (Read)%s\n\n", Dim, Reset)
-		password := prompt("API key: ")
+		fmt.Printf("\n%sBitbucket API Token%s\n", Bold, Reset)
+		fmt.Printf("%sApp passwords are deprecated. Create a token at: https://id.atlassian.com/manage-profile/security/api-tokens%s\n", Dim, Reset)
+		fmt.Printf("%sScope it for Bitbucket with: Repositories (Read), Pull requests (Read)%s\n\n", Dim, Reset)
+		password := prompt("API token: ")
 		if password != "" {
 			if err := saveEnvFile(password); err != nil {
 				fmt.Printf("%sWarning: Could not save password: %v%s\n", Yellow, err, Reset)
@@ -654,6 +654,10 @@ func getPRsForMember(member TeamMember) ([]PullRequest, error) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("bitbucket API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var prResponse PullRequestsResponse
@@ -1231,6 +1235,11 @@ func awaitBackgroundFetch(label string) error {
 	return nil
 }
 
+// worktreeConflictRe matches git's error when a branch is held by another
+// worktree, capturing that worktree's path. Message wording varies by git
+// version ("already checked out at" vs "already used by worktree at").
+var worktreeConflictRe = regexp.MustCompile(`is already (?:checked out|used by worktree) at '([^']+)'`)
+
 func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool) error {
 	fmt.Printf("%sProcessing: %s%s\n", Cyan, branch, Reset)
 
@@ -1249,10 +1258,26 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 		checkoutOutput, checkoutErr = runGitSilent("checkout", "--track", "origin/"+branch)
 	}
 	if checkoutErr != nil {
-		fmt.Printf(" %s✗%s\n", Red, Reset)
-		if useWorktree && strings.Contains(checkoutOutput, "is already checked out at") {
-			return fmt.Errorf("branch '%s' is checked out in another worktree — switch to a different branch there first", branch)
+		// Branch may be held by another worktree (e.g. the main repo checkout)
+		if m := worktreeConflictRe.FindStringSubmatch(firstOutput + "\n" + checkoutOutput); m != nil {
+			otherPath := m[1]
+			fmt.Printf(" %s✗%s\n", Red, Reset)
+			fmt.Printf("  %sBranch is checked out at %s%s\n", Yellow, otherPath, Reset)
+			if !promptYesNo("  Detach it there (git checkout --detach) and continue?") {
+				return fmt.Errorf("branch '%s' is checked out at %s — switch to a different branch there first", branch, otherPath)
+			}
+			fmt.Printf("  Detaching...")
+			if out, err := runCommandSilent("git", "-C", otherPath, "checkout", "--detach"); err != nil {
+				fmt.Printf(" %s✗%s\n", Red, Reset)
+				return fmt.Errorf("error detaching worktree at %s:\n%s", otherPath, strings.TrimSpace(out))
+			}
+			fmt.Printf(" %s✓%s\n", Green, Reset)
+			fmt.Printf("  Checking out...")
+			checkoutOutput, checkoutErr = runGitSilent("checkout", branch)
 		}
+	}
+	if checkoutErr != nil {
+		fmt.Printf(" %s✗%s\n", Red, Reset)
 		// Show first attempt's output if it differs — it's usually the most relevant
 		detail := strings.TrimSpace(checkoutOutput)
 		if first := strings.TrimSpace(firstOutput); first != "" && first != detail {
