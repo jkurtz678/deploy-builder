@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1231,11 +1232,16 @@ func awaitBackgroundFetch(label string) error {
 	return nil
 }
 
+// errMergeConflict is returned by syncAndMergeBranch when a merge stops on
+// conflicts, leaving the worktree mid-merge for manual resolution.
+var errMergeConflict = errors.New("merge conflict")
+
 func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool) error {
 	fmt.Printf("%sProcessing: %s%s\n", Cyan, branch, Reset)
 
 	// Checkout the feature branch
 	fmt.Printf("  Checking out...")
+	emitStep(branch, "checkout", "start")
 	var checkoutOutput string
 	var checkoutErr error
 	checkoutOutput, checkoutErr = runGitSilent("checkout", branch)
@@ -1250,6 +1256,7 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 	}
 	if checkoutErr != nil {
 		fmt.Printf(" %s✗%s\n", Red, Reset)
+		emitStep(branch, "checkout", "fail")
 		if useWorktree && strings.Contains(checkoutOutput, "is already checked out at") {
 			return fmt.Errorf("branch '%s' is checked out in another worktree — switch to a different branch there first", branch)
 		}
@@ -1261,17 +1268,21 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 		return fmt.Errorf("error checking out branch %s:\n%s", branch, detail)
 	}
 	fmt.Printf(" %s✓%s\n", Green, Reset)
+	emitStep(branch, "checkout", "ok")
 	indexCooldown()
 
 	// Pull latest from feature branch
 	fmt.Printf("  Pulling latest...")
+	emitStep(branch, "pull", "start")
 	headBefore := getHeadCommit()
 	runGitQuiet("pull", "origin", branch)
 	headAfter := getHeadCommit()
 	if headBefore != headAfter {
 		fmt.Printf(" %s✓↓%s\n", Green, Reset)
+		emitStep(branch, "pull", "changed")
 	} else {
 		fmt.Printf(" %s✓%s\n", Green, Reset)
+		emitStep(branch, "pull", "ok")
 	}
 
 	indexCooldown()
@@ -1279,38 +1290,47 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 	if syncWithMaster {
 		// Merge origin/master into feature branch
 		fmt.Printf("  Syncing with master...")
+		emitStep(branch, "sync", "start")
 		headBefore = getHeadCommit()
 		if err := runGitQuiet("merge", "origin/master", "-m", fmt.Sprintf("Merge origin/master into %s", branch)); err != nil {
 			if checkGitConflicts() {
 				fmt.Printf(" %s✗%s\n", Red, Reset)
+				emitConflict(branch, "sync")
 				fmt.Printf("\n%s╔════════════════════════════════════════════════════════════════╗%s\n", Red, Reset)
 				fmt.Printf("%s║  MERGE CONFLICT while syncing with master                      ║%s\n", Red, Reset)
 				fmt.Printf("%s║  Branch: %-52s ║%s\n", Red, truncate(branch, 52), Reset)
 				fmt.Printf("%s║  Please resolve conflicts manually, then re-run this tool.     ║%s\n", Red, Reset)
 				fmt.Printf("%s╚════════════════════════════════════════════════════════════════╝%s\n", Red, Reset)
-				return fmt.Errorf("merge conflict")
+				return errMergeConflict
 			}
 			fmt.Printf(" %s✗%s\n", Red, Reset)
+			emitStep(branch, "sync", "fail")
 			return fmt.Errorf("error syncing with master: %v", err)
 		}
 		headAfter = getHeadCommit()
 		if headBefore != headAfter {
 			fmt.Printf(" %s✓↓%s\n", Green, Reset)
+			emitStep(branch, "sync", "changed")
 		} else {
 			fmt.Printf(" %s✓%s\n", Green, Reset)
+			emitStep(branch, "sync", "ok")
 		}
 
 		indexCooldown()
 
 		// Push synced feature branch to origin
 		fmt.Printf("  Pushing to origin...")
+		emitStep(branch, "push", "start")
 		output, err := runGitSilent("push", "origin", branch)
 		if err != nil {
 			fmt.Printf(" %s⚠%s %s(could not push, continuing)%s\n", Yellow, Reset, Dim, Reset)
+			emitStep(branch, "push", "warn")
 		} else if strings.Contains(output, "Everything up-to-date") {
 			fmt.Printf(" %s✓%s\n", Green, Reset)
+			emitStep(branch, "push", "ok")
 		} else {
 			fmt.Printf(" %s✓↑%s\n", Green, Reset)
+			emitStep(branch, "push", "changed")
 		}
 
 		indexCooldown()
@@ -1320,6 +1340,7 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 	fmt.Printf("  Returning to deploy...")
 	if err := runGitQuiet("checkout", deployBranch); err != nil {
 		fmt.Printf(" %s✗%s\n", Red, Reset)
+		emitStep(branch, "merge", "fail")
 		return fmt.Errorf("error returning to deploy branch: %v", err)
 	}
 	fmt.Printf(" %s✓%s\n", Green, Reset)
@@ -1328,25 +1349,30 @@ func syncAndMergeBranch(branch string, deployBranch string, syncWithMaster bool)
 
 	// Merge origin/feature-branch into deploy branch
 	fmt.Printf("  Merging into deploy...")
+	emitStep(branch, "merge", "start")
 	headBefore = getHeadCommit()
 	if err := runGitQuiet("merge", "origin/"+branch, "-m", fmt.Sprintf("Merge origin/%s into deploy", branch)); err != nil {
 		if checkGitConflicts() {
 			fmt.Printf(" %s✗%s\n", Red, Reset)
+			emitConflict(branch, "merge")
 			fmt.Printf("\n%s╔════════════════════════════════════════════════════════════════╗%s\n", Red, Reset)
 			fmt.Printf("%s║  MERGE CONFLICT while merging into deploy                      ║%s\n", Red, Reset)
 			fmt.Printf("%s║  Branch: %-52s ║%s\n", Red, truncate(branch, 52), Reset)
 			fmt.Printf("%s║  Please resolve conflicts manually, then re-run this tool.     ║%s\n", Red, Reset)
 			fmt.Printf("%s╚════════════════════════════════════════════════════════════════╝%s\n", Red, Reset)
-			return fmt.Errorf("merge conflict")
+			return errMergeConflict
 		}
 		fmt.Printf(" %s✗%s\n", Red, Reset)
+		emitStep(branch, "merge", "fail")
 		return fmt.Errorf("error merging into deploy: %v", err)
 	}
 	headAfter = getHeadCommit()
 	if headBefore != headAfter {
 		fmt.Printf(" %s✓↓%s\n", Green, Reset)
+		emitStep(branch, "merge", "changed")
 	} else {
 		fmt.Printf(" %s✓%s\n", Green, Reset)
+		emitStep(branch, "merge", "ok")
 	}
 
 	return nil
@@ -1531,6 +1557,33 @@ func showCompletionSummary(deployBranch string, authorBranches map[string][]stri
 			fmt.Printf("- %s\n", b)
 		}
 	}
+}
+
+// checkoutDeployBranch checks out the deploy branch in the worktree: from origin
+// when there is no local copy yet, otherwise the local copy reset to match origin.
+// A local copy that was never pushed (a create that stopped on a conflict) is
+// kept as is, so the merges already made are not lost.
+func checkoutDeployBranch(deployBranch string) bool {
+	fmt.Printf("Checking out deploy branch '%s'...", deployBranch)
+	_, err := runGitSilent("checkout", "-b", deployBranch, "origin/"+deployBranch)
+	if err != nil {
+		// Branch might already exist locally in the worktree
+		if err := runGitQuiet("checkout", deployBranch); err != nil {
+			fmt.Printf(" %s✗%s\n", Red, Reset)
+			fmt.Printf("%sError: Could not checkout deploy branch '%s'%s\n", Red, deployBranch, Reset)
+			return false
+		}
+		if gitRefExists("refs/remotes/origin/" + deployBranch) {
+			runGitQuiet("reset", "--hard", "origin/"+deployBranch)
+		}
+	}
+	fmt.Printf(" %s✓%s\n", Green, Reset)
+	return true
+}
+
+func gitRefExists(ref string) bool {
+	_, err := runCommandSilent("git", "rev-parse", "--verify", "--quiet", ref)
+	return err == nil
 }
 
 func pushDeployBranch(deployBranch string) bool {
@@ -1821,6 +1874,13 @@ func printUsage() {
 	fmt.Println("  --config          Show current configuration")
 	fmt.Println("  --help            Show this help message")
 	fmt.Println()
+	fmt.Println("Non-interactive (used by the team-prs dashboard):")
+	fmt.Println("  apply             Build from a JSON spec on stdin:")
+	fmt.Println("                    {\"action\": \"create|add|resync\", \"deploy_branch\": \"...\",")
+	fmt.Println("                     \"branches\": [{\"name\": \"...\", \"author\": \"...\"}]}")
+	fmt.Println("  --events-fd <n>   With apply, write JSON progress events to this file descriptor")
+	fmt.Println("  deploys           Print known deploy branches as JSON, newest first")
+	fmt.Println()
 	fmt.Println("Worktree mode is always on — the main repo is never modified.")
 	fmt.Println()
 	fmt.Println("Examples:")
@@ -1905,6 +1965,15 @@ func main() {
 			mode = "config"
 		case "--help", "-h":
 			mode = "help"
+		case "apply":
+			mode = "apply"
+		case "deploys":
+			mode = "deploys"
+		case "--events-fd":
+			if i+1 < len(os.Args) {
+				i++
+				openEvents(os.Args[i])
+			}
 		}
 	}
 
@@ -1924,6 +1993,14 @@ func main() {
 		return
 	case "help":
 		printUsage()
+		return
+	case "deploys":
+		listDeploys()
+		return
+	case "apply":
+		if !applyMain() {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -1978,20 +2055,9 @@ func main() {
 			os.Exit(1)
 		}
 
-		// Checkout deploy branch in the worktree from origin
-		fmt.Printf("Checking out deploy branch '%s'...", deployBranch)
-		_, err := runGitSilent("checkout", "-b", deployBranch, "origin/"+deployBranch)
-		if err != nil {
-			// Branch might already exist locally in the worktree
-			if err := runGitQuiet("checkout", deployBranch); err != nil {
-				fmt.Printf(" %s✗%s\n", Red, Reset)
-				fmt.Printf("%sError: Could not checkout deploy branch '%s'%s\n", Red, deployBranch, Reset)
-				os.Exit(1)
-			}
-			// Reset to match origin
-			runGitQuiet("reset", "--hard", "origin/"+deployBranch)
+		if !checkoutDeployBranch(deployBranch) {
+			os.Exit(1)
 		}
-		fmt.Printf(" %s✓%s\n", Green, Reset)
 
 		fmt.Printf("Fetching team PRs from Bitbucket...\n")
 		branches, _, err := fetchAllTeamBranches()
@@ -2014,18 +2080,9 @@ func main() {
 		if choice == "resync" {
 			deployBranch := recentDeploy.DeployBranch
 
-			// Checkout deploy branch in the worktree from origin
-			fmt.Printf("Checking out deploy branch '%s'...", deployBranch)
-			_, err := runGitSilent("checkout", "-b", deployBranch, "origin/"+deployBranch)
-			if err != nil {
-				if err := runGitQuiet("checkout", deployBranch); err != nil {
-					fmt.Printf(" %s✗%s\n", Red, Reset)
-					fmt.Printf("%sError: Could not checkout deploy branch '%s'%s\n", Red, deployBranch, Reset)
-					os.Exit(1)
-				}
-				runGitQuiet("reset", "--hard", "origin/"+deployBranch)
+			if !checkoutDeployBranch(deployBranch) {
+				os.Exit(1)
 			}
-			fmt.Printf(" %s✓%s\n", Green, Reset)
 
 			// Fetch team PRs for the interactive resync menu
 			fmt.Printf("Fetching team PRs from Bitbucket...\n")
