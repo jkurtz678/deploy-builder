@@ -100,6 +100,13 @@ func validBranchName(name string) bool {
 	return err == nil
 }
 
+// isKnownDeploy reports whether deploy-builder has built a deploy branch of
+// this name, which is what its metadata file records.
+func isKnownDeploy(name string) bool {
+	meta, err := loadDeployMetadata(name)
+	return err == nil && meta.DeployBranch != ""
+}
+
 func readApplySpec(r io.Reader) (applySpec, error) {
 	var spec applySpec
 	if err := json.NewDecoder(r).Decode(&spec); err != nil {
@@ -121,8 +128,13 @@ func readApplySpec(r io.Reader) (applySpec, error) {
 	var branches []applyBranch
 	for _, b := range spec.Branches {
 		b.Name = strings.TrimPrefix(strings.TrimSpace(b.Name), "origin/")
-		if b.Name == "master" || b.Name == "main" || isDeployBranch(b.Name) || !validBranchName(b.Name) {
+		if b.Name == "master" || b.Name == "main" || !validBranchName(b.Name) {
 			return spec, fmt.Errorf("'%s' cannot be merged into a deploy branch", b.Name)
+		}
+		// A date-led name alone proves nothing: feature branches are named that
+		// way too. Only a branch this tool built as a deploy is refused.
+		if b.Name == spec.DeployBranch || isKnownDeploy(b.Name) {
+			return spec, fmt.Errorf("'%s' is itself a deploy branch, so it cannot be merged into one", b.Name)
 		}
 		if seen[b.Name] {
 			continue
